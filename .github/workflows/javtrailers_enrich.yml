@@ -1,0 +1,174 @@
+name: JAVTrailers Data Enrichment Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_id:
+        description: 'Worker ID ("all" to launch 3 parallel synced workers, or "1", "2", "3")'
+        required: false
+        default: 'all'
+      total_workers:
+        description: 'Total number of parallel workers (default 3)'
+        required: false
+        default: '3'
+      limit:
+        description: 'Limit titles per run (0 for all pending in shard)'
+        required: false
+        default: '0'
+      direction:
+        description: 'Enrichment direction: "desc" (newest first) or "asc" (oldest first)'
+        required: false
+        default: 'desc'
+      max_minutes:
+        description: 'Safety timer in minutes before graceful commit (default 270)'
+        required: false
+        default: '270'
+      max_part_mb:
+        description: 'Max size in MB per partition file (default 85)'
+        required: false
+        default: '85'
+      max_repo_gb:
+        description: 'Stop workers if data/ or .git/ reaches this size in GB (default 8.5)'
+        required: false
+        default: '8.5'
+      auto_continue:
+        description: 'Auto-restart this worker after 3 min cooldown if pending titles remain (true/false)'
+        required: false
+        default: 'true'
+
+jobs:
+  launch_all:
+    if: github.event.inputs.worker_id == 'all' || github.event.inputs.worker_id == ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Parallel Enrichment Workers
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          TOTAL_WORKERS: ${{ github.event.inputs.total_workers || '3' }}
+        run: |
+          for WID in $(seq 1 "$TOTAL_WORKERS"); do
+            echo "-> Dispatching JAVTrailers Worker $WID/$TOTAL_WORKERS..."
+            gh workflow run javtrailers_enrich.yml \
+              --ref "${{ github.ref_name || 'main' }}" \
+              -f worker_id="$WID" \
+              -f total_workers="$TOTAL_WORKERS" \
+              -f limit="${{ github.event.inputs.limit || '0' }}" \
+              -f direction="${{ github.event.inputs.direction || 'desc' }}" \
+              -f max_minutes="${{ github.event.inputs.max_minutes || '270' }}" \
+              -f max_part_mb="${{ github.event.inputs.max_part_mb || '85' }}" \
+              -f max_repo_gb="${{ github.event.inputs.max_repo_gb || '8.5' }}" \
+              -f auto_continue="${{ github.event.inputs.auto_continue || 'true' }}" || {
+                curl -s -X POST \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${{ github.repository }}/actions/workflows/javtrailers_enrich.yml/dispatches" \
+                  -d "{\"ref\":\"${{ github.ref_name || 'main' }}\",\"inputs\":{\"worker_id\":\"$WID\",\"total_workers\":\"$TOTAL_WORKERS\",\"limit\":\"${{ github.event.inputs.limit || '0' }}\",\"direction\":\"${{ github.event.inputs.direction || 'desc' }}\",\"max_minutes\":\"${{ github.event.inputs.max_minutes || '270' }}\",\"max_part_mb\":\"${{ github.event.inputs.max_part_mb || '85' }}\",\"max_repo_gb\":\"${{ github.event.inputs.max_repo_gb || '8.5' }}\",\"auto_continue\":\"${{ github.event.inputs.auto_continue || 'true' }}\"}}"
+              }
+            sleep 5
+          done
+
+  scrape:
+    if: github.event.inputs.worker_id != 'all' && github.event.inputs.worker_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      NODE_OPTIONS: '--max-old-space-size=6144'
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Sync Latest Data Before Scraping
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main || true
+
+      - name: Run Detail & Trailer Enrichment (Worker ${{ github.event.inputs.worker_id }}/${{ github.event.inputs.total_workers || '3' }})
+        run: |
+          node src/enricher.js \
+            --worker-id ${{ github.event.inputs.worker_id }} \
+            --total-workers ${{ github.event.inputs.total_workers || '3' }} \
+            --limit ${{ github.event.inputs.limit || '0' }} \
+            --direction ${{ github.event.inputs.direction || 'desc' }} \
+            --max-minutes ${{ github.event.inputs.max_minutes || '270' }} \
+            --max-part-mb ${{ github.event.inputs.max_part_mb || '85' }} \
+            --max-repo-gb ${{ github.event.inputs.max_repo_gb || '8.5' }}
+
+      - name: Commit and Push Worker Data Partitions
+        if: always()
+        env:
+          WORKER_ID: ${{ github.event.inputs.worker_id }}
+          TOTAL_WORKERS: ${{ github.event.inputs.total_workers || '3' }}
+          DIRECTION: ${{ github.event.inputs.direction || 'desc' }}
+        run: |
+          node src/status.js || true
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/enriched/ data/checkpoint*.json
+          git commit -m "Auto-enrich [w${WORKER_ID}/${TOTAL_WORKERS}]: sync JAVTrailers (${DIRECTION}) [skip ci]" || echo "No changes"
+          for i in $(seq 1 10); do
+            git pull --rebase origin main || true
+            if git push origin HEAD:main; then
+              echo "✅ Worker $WORKER_ID/$TOTAL_WORKERS pushed to main"
+              break
+            fi
+            sleep $(( (RANDOM % 6) + 3 ))
+          done
+
+      - name: Auto-Continue Worker Shard After 3-Minute Cooldown
+        if: success() && (github.event.inputs.auto_continue != 'false')
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          WORKER_ID: ${{ github.event.inputs.worker_id }}
+          TOTAL_WORKERS: ${{ github.event.inputs.total_workers || '3' }}
+          MAX_REPO_GB: ${{ github.event.inputs.max_repo_gb || '8.5' }}
+        run: |
+          git pull --rebase origin main || true
+          DATA_BYTES=$(du -sb data 2>/dev/null | awk '{print $1}' || echo 0)
+          GIT_BYTES=$(du -sb .git 2>/dev/null | awk '{print $1}' || echo 0)
+          MAX_BYTES=$(awk -v gb="$MAX_REPO_GB" 'BEGIN { printf "%.0f", gb * 1024 * 1024 * 1024 }')
+          if [ "$DATA_BYTES" -ge "$MAX_BYTES" ] || [ "$GIT_BYTES" -ge "$MAX_BYTES" ]; then
+            echo "🛑 Repo size threshold (${MAX_REPO_GB} GB) reached! Halting auto-continue."
+            exit 0
+          fi
+
+          CHECK_RESULT=$(node src/check-continue.js --worker-id "$WORKER_ID" --total-workers "$TOTAL_WORKERS")
+          echo "Status: $CHECK_RESULT"
+
+          if echo "$CHECK_RESULT" | grep -q "CONTINUE"; then
+            echo "Sleeping 180s cooldown before next run..."
+            sleep 180
+            gh workflow run javtrailers_enrich.yml \
+              --ref "${{ github.ref_name || 'main' }}" \
+              -f worker_id="$WORKER_ID" \
+              -f total_workers="$TOTAL_WORKERS" \
+              -f limit="${{ github.event.inputs.limit || '0' }}" \
+              -f direction="${{ github.event.inputs.direction || 'desc' }}" \
+              -f max_minutes="${{ github.event.inputs.max_minutes || '270' }}" \
+              -f max_part_mb="${{ github.event.inputs.max_part_mb || '85' }}" \
+              -f max_repo_gb="$MAX_REPO_GB" \
+              -f auto_continue="true" || {
+                curl -s -X POST \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${{ github.repository }}/actions/workflows/javtrailers_enrich.yml/dispatches" \
+                  -d "{\"ref\":\"${{ github.ref_name || 'main' }}\",\"inputs\":{\"worker_id\":\"$WORKER_ID\",\"total_workers\":\"$TOTAL_WORKERS\",\"limit\":\"${{ github.event.inputs.limit || '0' }}\",\"direction\":\"${{ github.event.inputs.direction || 'desc' }}\",\"max_minutes\":\"${{ github.event.inputs.max_minutes || '270' }}\",\"max_part_mb\":\"${{ github.event.inputs.max_part_mb || '85' }}\",\"max_repo_gb\":\"$MAX_REPO_GB\",\"auto_continue\":\"true\"}}"
+              }
+          else
+            echo "🎉 ALL titles in Worker $WORKER_ID/$TOTAL_WORKERS shard are 100% enriched!"
+          fi
