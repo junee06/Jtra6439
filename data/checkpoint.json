@@ -3,5 +3,12 @@
     "total_enriched": 3,
     "failed_ids": [],
     "last_run": "2026-11-30T19:48:54.601Z"
+  },
+  "catalog": {
+    "last_run": "2026-12-01T08:47:13.356Z",
+    "total_items": 10336,
+    "total_pages": 22132,
+    "pages_indexed": 500,
+    "is_complete": false
   }
 }
