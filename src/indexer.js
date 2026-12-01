@@ -17,6 +17,8 @@ import {
     DEFAULT_DELAY_MS
 } from './config.js';
 
+const MAX_CATALOG_PART_BYTES = 70 * 1024 * 1024; // Strictly under GitHub 100MB limit
+
 const __filename = fileURLToPath(import.meta.url);
 
 function parseArgs() {
@@ -82,13 +84,55 @@ function saveCheckpoint(state) {
     fs.renameSync(tmp, CHECKPOINT_PATH);
 }
 
-function saveCatalogFile(filePath, items) {
-    if (!fs.existsSync(path.dirname(filePath))) {
-        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+function saveCatalogSharded(items, isTest = false) {
+    if (!fs.existsSync(CATALOG_DIR)) {
+        fs.mkdirSync(CATALOG_DIR, { recursive: true });
     }
-    const tmp = `${filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(items, null, 2), 'utf8');
-    fs.renameSync(tmp, filePath);
+    if (isTest) {
+        const testPath = path.join(CATALOG_DIR, 'javtrailers_catalog_test.json');
+        const tmp = `${testPath}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(items, null, 2), 'utf8');
+        fs.renameSync(tmp, testPath);
+        return [path.basename(testPath)];
+    }
+
+    const writtenFiles = [];
+    let partNum = 1;
+    let chunk = [];
+    let chunkBytes = 2;
+
+    const flushChunk = () => {
+        const fname = `javtrailers_catalog_part${partNum}.json`;
+        const fpath = path.join(CATALOG_DIR, fname);
+        const tmp = `${fpath}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(chunk, null, 2), 'utf8');
+        fs.renameSync(tmp, fpath);
+        writtenFiles.push(fname);
+        partNum++;
+        chunk = [];
+        chunkBytes = 2;
+    };
+
+    for (const item of items) {
+        const serialized = JSON.stringify(item, null, 2);
+        const estBytes = Buffer.byteLength(serialized, 'utf8') + 4;
+        if (chunkBytes + estBytes >= MAX_CATALOG_PART_BYTES && chunk.length > 0) {
+            flushChunk();
+        }
+        chunk.push(item);
+        chunkBytes += estBytes;
+    }
+    if (chunk.length > 0 || writtenFiles.length === 0) {
+        flushChunk();
+    }
+
+    // Remove stale extra catalog part files if total parts shrank
+    for (const f of fs.readdirSync(CATALOG_DIR)) {
+        if (/^javtrailers_catalog_part\d+\.json$/.test(f) && !writtenFiles.includes(f)) {
+            try { fs.unlinkSync(path.join(CATALOG_DIR, f)); } catch {}
+        }
+    }
+    return writtenFiles;
 }
 
 export async function runIndexer() {
@@ -121,21 +165,39 @@ export async function runIndexer() {
         fs.mkdirSync(CATALOG_DIR, { recursive: true });
     }
 
-    const outputFile = opts.isTest
-        ? path.join(CATALOG_DIR, 'javtrailers_catalog_test.json')
-        : CATALOG_FILE;
-
     const existingMap = new Map();
-    if (fs.existsSync(outputFile)) {
-        try {
-            const currentItems = JSON.parse(fs.readFileSync(outputFile, 'utf8'));
-            if (Array.isArray(currentItems)) {
-                for (const it of currentItems) {
-                    const key = String(it.content_id || it.id || '');
-                    if (key) existingMap.set(key, it);
+    if (opts.isTest) {
+        const testPath = path.join(CATALOG_DIR, 'javtrailers_catalog_test.json');
+        if (fs.existsSync(testPath)) {
+            try {
+                const currentItems = JSON.parse(fs.readFileSync(testPath, 'utf8'));
+                if (Array.isArray(currentItems)) {
+                    for (const it of currentItems) {
+                        const key = String(it.content_id || it.id || '');
+                        if (key) existingMap.set(key, it);
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
+    } else if (fs.existsSync(CATALOG_DIR)) {
+        const partFiles = fs.readdirSync(CATALOG_DIR)
+            .filter(f => /^javtrailers_catalog(?:_part\d+)?\.json$/.test(f))
+            .sort((a, b) => {
+                const na = parseInt((a.match(/\d+/) || ['0'])[0], 10);
+                const nb = parseInt((b.match(/\d+/) || ['0'])[0], 10);
+                return na - nb;
+            });
+        for (const f of partFiles) {
+            try {
+                const currentItems = JSON.parse(fs.readFileSync(path.join(CATALOG_DIR, f), 'utf8'));
+                if (Array.isArray(currentItems)) {
+                    for (const it of currentItems) {
+                        const key = String(it.content_id || it.id || '');
+                        if (key) existingMap.set(key, it);
+                    }
+                }
+            } catch {}
+        }
     }
 
     console.log(`\n======================================================`);
@@ -164,7 +226,7 @@ export async function runIndexer() {
 
     const flushProgress = (pagesIndexed, isComplete = false) => {
         const allItems = Array.from(existingMap.values());
-        saveCatalogFile(outputFile, allItems);
+        saveCatalogSharded(allItems, opts.isTest);
         if (!opts.isTest) {
             checkpoint.catalog = {
                 last_run: new Date().toISOString(),
