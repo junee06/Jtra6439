@@ -52,20 +52,24 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add data/catalog/ data/checkpoint.json
-          git commit -m "Catalog: sync JAVTrailers catalog progress [skip ci]" || echo "No catalog changes"
-          PUSHED=false
-          for i in $(seq 1 8); do
-            git pull --rebase origin main || true
-            if git push origin HEAD:main; then
-              echo "✅ Catalog pushed to main"
-              PUSHED=true
-              break
+          if git diff --staged --quiet; then
+            echo "No catalog changes to commit."
+          else
+            git commit -m "Catalog: sync JAVTrailers catalog progress [skip ci]"
+            PUSHED=false
+            for i in $(seq 1 8); do
+              git pull --rebase origin main || true
+              if git push origin HEAD:main; then
+                echo "✅ Catalog pushed to main"
+                PUSHED=true
+                break
+              fi
+              sleep $(( (RANDOM % 5) + 3 ))
+            done
+            if [ "$PUSHED" != "true" ]; then
+              echo "❌ Failed to push catalog to origin/main after 8 attempts!"
+              exit 1
             fi
-            sleep $(( (RANDOM % 5) + 3 ))
-          done
-          if [ "$PUSHED" != "true" ]; then
-            echo "❌ Failed to push catalog to origin/main after 8 attempts!"
-            exit 1
           fi
 
       - name: Auto-Continue Catalog OR Launch Parallel Enrichment Workers

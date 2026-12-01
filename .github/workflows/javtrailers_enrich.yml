@@ -119,15 +119,25 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add data/enriched/ data/checkpoint*.json
-          git commit -m "Auto-enrich [w${WORKER_ID}/${TOTAL_WORKERS}]: sync JAVTrailers (${DIRECTION}) [skip ci]" || echo "No changes"
-          for i in $(seq 1 10); do
-            git pull --rebase origin main || true
-            if git push origin HEAD:main; then
-              echo "✅ Worker $WORKER_ID/$TOTAL_WORKERS pushed to main"
-              break
+          if git diff --staged --quiet; then
+            echo "No enriched changes to commit."
+          else
+            git commit -m "Auto-enrich [w${WORKER_ID}/${TOTAL_WORKERS}]: sync JAVTrailers (${DIRECTION}) [skip ci]"
+            PUSHED=false
+            for i in $(seq 1 10); do
+              git pull --rebase origin main || true
+              if git push origin HEAD:main; then
+                echo "✅ Worker $WORKER_ID/$TOTAL_WORKERS pushed to main"
+                PUSHED=true
+                break
+              fi
+              sleep $(( (RANDOM % 6) + 3 ))
+            done
+            if [ "$PUSHED" != "true" ]; then
+              echo "❌ Failed to push worker $WORKER_ID after 10 attempts!"
+              exit 1
             fi
-            sleep $(( (RANDOM % 6) + 3 ))
-          done
+          fi
 
       - name: Auto-Continue Worker Shard After 3-Minute Cooldown
         if: success() && (github.event.inputs.auto_continue != 'false')

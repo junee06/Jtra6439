@@ -30,7 +30,8 @@ function parseArgs() {
         maxPages: Infinity,
         startPage: 1,
         maxMinutes: 270,
-        delayMs: DEFAULT_DELAY_MS
+        concurrency: 6,
+        delayMs: 80
     };
 
     let explicitPages = false;
@@ -54,6 +55,10 @@ function parseArgs() {
         } else if (args[i] === '--max-minutes' && args[i + 1]) {
             const m = parseFloat(args[i + 1]);
             if (!isNaN(m) && m > 0) opts.maxMinutes = m;
+            i++;
+        } else if (args[i] === '--concurrency' && args[i + 1]) {
+            const c = parseInt(args[i + 1], 10);
+            if (!isNaN(c) && c > 0) opts.concurrency = Math.min(12, c);
             i++;
         } else if (args[i] === '--delay' && args[i + 1]) {
             opts.delayMs = parseInt(args[i + 1], 10);
@@ -255,52 +260,85 @@ export async function runIndexer() {
     process.on('SIGTERM', handleExit);
 
     let totalNew = 0;
-    for (let page = opts.startPage; page <= targetPages; page++) {
-        if (Date.now() - startTime >= maxExecutionMs) {
-            console.log(`\n⏳ Max execution time reached (${opts.maxMinutes} mins) at page ${lastPageDone}/${targetPages}.`);
-            timedOut = true;
-            break;
-        }
+    let pagesDoneCount = 0;
+    let nextPage = opts.startPage;
 
-        if (page % 25 === 0) {
-            const hs = v8.getHeapStatistics();
-            if (hs.used_heap_size / hs.heap_size_limit >= 0.80) {
-                console.log(`\n⚠️ Heap >= 80%. Saving & handing off to next workflow...`);
-                timedOut = true;
-                break;
-            }
-        }
-
-        process.stdout.write(`  [Page ${page}/${targetPages}]... `);
-        const html = (page === opts.startPage) ? firstHtml : await client.getVideosPage(page);
-        if (!html) {
-            console.log('❌ Failed.');
-            continue;
-        }
-
-        const parsed = (page === opts.startPage) ? firstParsed : parseVideosListPage(html, page);
-        let pageNew = 0;
-
-        for (const item of parsed.items) {
+    // Seed first page already fetched
+    if (opts.startPage <= targetPages) {
+        let pNew = 0;
+        for (const item of firstParsed.items) {
             const key = String(item.content_id || item.id || '');
             if (!key) continue;
             if (!existingMap.has(key)) {
                 existingMap.set(key, item);
-                pageNew++;
+                pNew++;
                 totalNew++;
             } else {
                 existingMap.set(key, { ...existingMap.get(key), ...item });
             }
         }
-
-        lastPageDone = page;
-        console.log(`✅ ${parsed.items.length} videos (${pageNew} new).`);
-
-        if (page % 50 === 0) {
-            flushProgress(page, false);
-            console.log(`  [Indexer] 💾 Checkpoint saved (${existingMap.size} titles)`);
-        }
+        lastPageDone = opts.startPage;
+        nextPage = opts.startPage + 1;
+        pagesDoneCount = 1;
+        console.log(`  [Page ${opts.startPage}/${targetPages}] ✅ ${firstParsed.items.length} videos (${pNew} new).`);
     }
+
+    const crawlWorker = async () => {
+        while (!isTerminating && !timedOut) {
+            if (Date.now() - startTime >= maxExecutionMs) {
+                console.log(`\n⏳ Max execution time reached (${opts.maxMinutes} mins) at page ${lastPageDone}/${targetPages}.`);
+                timedOut = true;
+                break;
+            }
+
+            const page = nextPage++;
+            if (page > targetPages) break;
+
+            if (page % 50 === 0) {
+                const hs = v8.getHeapStatistics();
+                if (hs.used_heap_size / hs.heap_size_limit >= 0.80) {
+                    console.log(`\n⚠️ Heap >= 80%. Saving & handing off to next workflow...`);
+                    timedOut = true;
+                    break;
+                }
+            }
+
+            const html = await client.getVideosPage(page);
+            if (!html) {
+                console.log(`  [Page ${page}/${targetPages}] ❌ Failed.`);
+                continue;
+            }
+
+            const parsed = parseVideosListPage(html, page);
+            let pageNew = 0;
+
+            for (const item of parsed.items) {
+                const key = String(item.content_id || item.id || '');
+                if (!key) continue;
+                if (!existingMap.has(key)) {
+                    existingMap.set(key, item);
+                    pageNew++;
+                    totalNew++;
+                } else {
+                    existingMap.set(key, { ...existingMap.get(key), ...item });
+                }
+            }
+
+            if (page > lastPageDone) lastPageDone = page;
+            pagesDoneCount++;
+            if (pagesDoneCount <= 10 || pagesDoneCount % 25 === 0 || page === targetPages) {
+                console.log(`  [Page ${page}/${targetPages}] ✅ ${parsed.items.length} videos (${pageNew} new) | Total: ${existingMap.size}`);
+            }
+
+            if (pagesDoneCount % 200 === 0) {
+                flushProgress(lastPageDone, false);
+                console.log(`  [Indexer] 💾 Checkpoint saved (${existingMap.size} titles, page ${lastPageDone})`);
+            }
+        }
+    };
+
+    const workerCount = opts.isTest ? 1 : opts.concurrency;
+    await Promise.all(Array.from({ length: workerCount }, () => crawlWorker()));
 
     const completedAll = !timedOut && lastPageDone >= targetPages;
     const allItems = flushProgress(lastPageDone, completedAll);
